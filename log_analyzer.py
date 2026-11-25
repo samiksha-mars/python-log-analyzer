@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Summarize Apache/Nginx access logs (Common and Combined Log Format)."""
 
+import argparse
+import gzip
+import json
 import re
+import sys
+from contextlib import nullcontext
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -105,3 +110,108 @@ def analyze(lines, status_filter=None):
         elif status_filter is None or status_class(entry.status) == status_filter:
             report.add(entry)
     return report
+
+
+def open_log(name):
+    """Open a log file for reading text; '-' is stdin and '.gz' files are decompressed."""
+    if name == "-":
+        return nullcontext(sys.stdin)
+    if name.endswith(".gz"):
+        return gzip.open(name, "rt", encoding="utf-8", errors="replace")
+    return open(name, encoding="utf-8", errors="replace")
+
+
+def format_bytes(size):
+    """Format a byte count for humans, e.g. 1536 -> '1.5 KiB'."""
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size} B" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+
+
+def to_dict(report, top):
+    return {
+        "requests": report.requests,
+        "malformed_lines": report.malformed,
+        "unique_ips": len(report.ips),
+        "bytes": report.bytes,
+        "error_rate": round(report.error_rate, 4),
+        "first": report.first.isoformat() if report.first else None,
+        "last": report.last.isoformat() if report.last else None,
+        "status_classes": dict(sorted(report.statuses.items())),
+        "methods": dict(report.methods.most_common()),
+        "top_paths": report.paths.most_common(top),
+        "top_ips": report.ips.most_common(top),
+        "top_404s": report.not_found.most_common(top),
+        "top_agents": report.agents.most_common(top),
+        "busiest_hours": report.hours.most_common(top),
+    }
+
+
+def print_report(report, top, out=None):
+    out = out or sys.stdout
+
+    def section(title, items):
+        if not items:
+            return
+        print(f"\n{title}", file=out)
+        width = max(len(str(count)) for _, count in items)
+        for key, count in items:
+            print(f"  {count:>{width}}  {key}", file=out)
+
+    if not report.requests:
+        print("No matching requests.", file=out)
+    else:
+        print(f"Requests      {report.requests}", file=out)
+        print(f"Unique IPs    {len(report.ips)}", file=out)
+        print(f"Data served   {format_bytes(report.bytes)}", file=out)
+        print(f"Error rate    {report.error_rate:.1%}", file=out)
+        print(f"Time range    {report.first:%Y-%m-%d %H:%M} to {report.last:%Y-%m-%d %H:%M}", file=out)
+        section("Status classes", sorted(report.statuses.items()))
+        section("Methods", report.methods.most_common())
+        section(f"Top {top} paths", report.paths.most_common(top))
+        section(f"Top {top} IPs", report.ips.most_common(top))
+        section(f"Top {top} not-found paths", report.not_found.most_common(top))
+        section(f"Top {top} user agents", report.agents.most_common(top))
+        section("Busiest hours", report.hours.most_common(top))
+    if report.malformed:
+        print(f"\n({report.malformed} malformed line(s) skipped)", file=out)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="Summarize Apache/Nginx access logs.")
+    parser.add_argument("files", nargs="*", default=["-"], help="log files, plain or .gz (default: stdin)")
+    parser.add_argument("-n", "--top", type=int, default=5, help="entries to show per list (default: 5)")
+    parser.add_argument("-s", "--status", choices=["1xx", "2xx", "3xx", "4xx", "5xx"],
+                        help="only count requests with this status class")
+    parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.top < 1:
+        parser.error("--top must be at least 1")
+
+    def all_lines():
+        for name in args.files:
+            with open_log(name) as handle:
+                yield from handle
+
+    try:
+        report = analyze(all_lines(), args.status)
+    except (OSError, EOFError) as error:
+        where = f"{error.filename}: " if getattr(error, "filename", None) else ""
+        print(f"error: {where}{getattr(error, 'strerror', None) or error}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(to_dict(report, args.top), indent=2))
+    else:
+        print_report(report, args.top)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
