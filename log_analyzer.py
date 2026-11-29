@@ -97,6 +97,18 @@ class Report:
             return 0.0
         return (self.statuses["4xx"] + self.statuses["5xx"]) / self.requests
 
+    def breakdowns(self, top):
+        """(json key, heading, [(key, count), ...]) for every counted breakdown, in display order."""
+        return [
+            ("status_classes", "Status classes", sorted(self.statuses.items())),
+            ("methods", "Methods", self.methods.most_common()),
+            ("top_paths", f"Top {top} paths", self.paths.most_common(top)),
+            ("top_ips", f"Top {top} IPs", self.ips.most_common(top)),
+            ("top_404s", f"Top {top} not-found paths", self.not_found.most_common(top)),
+            ("top_agents", f"Top {top} user agents", self.agents.most_common(top)),
+            ("busiest_hours", "Busiest hours", self.hours.most_common(top)),
+        ]
+
 
 def analyze(lines, status_filter=None):
     """Build a Report from log lines. ``status_filter`` like '5xx' keeps only that class."""
@@ -129,8 +141,12 @@ def format_bytes(size):
         size /= 1024
 
 
+# Breakdowns over a small, fixed set of keys are emitted as JSON objects; ranked lists stay lists.
+JSON_OBJECT_SECTIONS = {"status_classes", "methods"}
+
+
 def to_dict(report, top):
-    return {
+    result = {
         "requests": report.requests,
         "malformed_lines": report.malformed,
         "unique_ips": len(report.ips),
@@ -138,14 +154,10 @@ def to_dict(report, top):
         "error_rate": round(report.error_rate, 4),
         "first": report.first.isoformat() if report.first else None,
         "last": report.last.isoformat() if report.last else None,
-        "status_classes": dict(sorted(report.statuses.items())),
-        "methods": dict(report.methods.most_common()),
-        "top_paths": report.paths.most_common(top),
-        "top_ips": report.ips.most_common(top),
-        "top_404s": report.not_found.most_common(top),
-        "top_agents": report.agents.most_common(top),
-        "busiest_hours": report.hours.most_common(top),
     }
+    for key, _, items in report.breakdowns(top):
+        result[key] = dict(items) if key in JSON_OBJECT_SECTIONS else items
+    return result
 
 
 def print_report(report, top, out=None):
@@ -167,13 +179,8 @@ def print_report(report, top, out=None):
         print(f"Data served   {format_bytes(report.bytes)}", file=out)
         print(f"Error rate    {report.error_rate:.1%}", file=out)
         print(f"Time range    {report.first:%Y-%m-%d %H:%M} to {report.last:%Y-%m-%d %H:%M}", file=out)
-        section("Status classes", sorted(report.statuses.items()))
-        section("Methods", report.methods.most_common())
-        section(f"Top {top} paths", report.paths.most_common(top))
-        section(f"Top {top} IPs", report.ips.most_common(top))
-        section(f"Top {top} not-found paths", report.not_found.most_common(top))
-        section(f"Top {top} user agents", report.agents.most_common(top))
-        section("Busiest hours", report.hours.most_common(top))
+        for _, title, items in report.breakdowns(top):
+            section(title, items)
     if report.malformed:
         print(f"\n({report.malformed} malformed line(s) skipped)", file=out)
 
